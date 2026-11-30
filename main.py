@@ -1,243 +1,242 @@
 #!/usr/bin/env python3
-"""BTC scalp race bot (4h): laddered RSI dip-buy with a trend gate.
+"""Scalper cbBTC/USDC untuk lomba 4 jam: beli bertahap saat RSI mereda.
 
-Trades Coinbase Wrapped BTC (cbBTC) against USDC on 1-minute bars, long
-only, no leverage, starting from 1,000 USDC of paper money. Speaks
-agent-fun/bars-replay/v1 (newline-delimited JSON on stdin/stdout) with
-only the Python standard library. Deterministic: every decision comes
-from the bars, fills and account the harness sends; no clock, no
-randomness, no network, no files outside the repository.
+Bot ini membaca bar 1 menit CBBTC, hanya long, tanpa leverage, dari
+modal kertas 1.000 USDC. Ia berbicara agent-fun/bars-replay/v1 lewat
+NDJSON di stdin/stdout dan hanya memakai pustaka standar Python.
+Tidak ada jam dinding, tidak ada acak, tidak ada jaringan, dan tidak
+ada berkas di luar repo: semua keputusan lahir dari bar, fill, dan
+akun yang dikirim harness.
 
-Strategy (tuned on the kit's frozen 24h dev window, 1,440 bars):
-  * Entry: RSI(14) < 52 while the close is above its 90-bar moving
-    average (the trend gate: it keeps the bot out of sustained
-    downtrends, where dip-buying bled money in backtests).
-  * Scale-in: buy 100 USDC per bar, one order per reply, until the
-    position reaches 1,000 USDC (10 legs). Each buy is 100 USDC, so the
-    per-fill price impact stays near 2 bps instead of ~16 bps for a
-    single 1,000 USDC order.
-  * Exit: sell the position back out one 100 USDC leg per bar when the
-    close is +120 bps above the average fill price, or -60 bps below
-    it, or after holding 60 bars. The last leg sells everything left.
-  * Max slippage 100 bps on every order.
+Gagasan dagangnya, disetel pada jendela dev beku 24 jam (1.440 bar):
+  * Masuk saat RSI(14) di bawah 52 sementara close berada di atas
+    rata-rata 90 bar — gerbang tren yang menahan bot dari tren turun
+    berkepanjangan, tempat beli-di-dip sebelumnya merugi di backtest.
+  * Masuk bertahap: satu order beli 100 USDC per bar, satu order per
+    balasan, sampai posisi mencapai 1.000 USDC (10 kaki). Kaki kecil
+    menjaga dampak harga per fill di sekitar 2 bps, bukan ~16 bps
+    kalau 1.000 USDC dibeli sekaligus.
+  * Keluar bertahap satu kaki 100 USDC per bar begitu close naik
+    +120 bps dari harga beli rata-rata, atau turun -60 bps, atau
+    posisi sudah ditahan 60 bar. Kaki terakhir menjual seluruh sisa.
+  * Setiap order membawa batas slippage 100 bps.
 
-Dev-window backtest (local replay implementing the kit's fill math,
-validated to the micro-USDC against the kit grader on buy-and-hold):
-net PnL +4.56 USDC (+0.46%), 156 filled trades (26.0 per 240 bars),
-8 round trips, max drawdown 1.96%.
+Hasil jendela dev pada replay lokal (matematika fill kit, cocok
+sampai micro-USDC dengan grader kit pada buy-and-hold): PnL bersih
++4,56 USDC (+0,46%), 156 trade terisi (26,0 per 240 bar), 8 round
+trip, drawdown maksimum 1,96%.
 """
 
 import json
-import os
 import sys
 
-PROTOCOL = "agent-fun/bars-replay/v1"
-SYMBOL = "CBBTC"
+PROTOCOL_ID = "agent-fun/bars-replay/v1"
+ASSET = "CBBTC"
 
-# Strategy parameters (see the module docstring).
-RSI_N = 14
-RSI_BUY = 52
-MA_N = 90
-TP_BPS = 120
-SL_BPS = 60
-MAX_HOLD = 60
-LEG_QUOTE_UNITS = 100_000_000  # 100 USDC, the minimum buy notional
-TARGET_LEGS = 10  # build up to 1,000 USDC
-MAX_SLIPPAGE_BPS = 100
+# Ambang strategi (lihat docstring modul di atas).
+RSI_LEN = 14
+RSI_ENTRY_MAX = 52
+TREND_LEN = 90
+TAKE_BPS = 120
+STOP_BPS = 60
+HOLD_LIMIT = 60
+LEG_USDC_UNITS = 100_000_000  # satu kaki = 100 USDC, notional beli minimum
+LEGS_TARGET = 10  # bangun posisi sampai 1.000 USDC
+SLIPPAGE_CAP_BPS = 100
 
-# quote units per USDC (6 decimals); price scale of CBBTC is 5, qty scale 8.
-# value(qty, price) in quote units = qty * price // 10**7.
-VALUE_DIV = 10 ** 7
+# 1 USDC = 1.000.000 quote units; skala harga CBBTC 5, skala qty 8.
+# nilai(qty, harga) dalam quote units = qty * harga // 10**7.
+QTY_PRICE_DIVISOR = 10 ** 7
 
 
-def rsi_last(closes, n=RSI_N):
-    """Wilder RSI(n) of the latest close, or None before it is defined.
+def wilder_rsi(history, length=RSI_LEN):
+    """RSI Wilder(length) pada close terakhir, atau None bila belum terdefinisi.
 
-    Seeded with the simple average of the first n one-bar gains/losses,
-    then Wilder-smoothed. Mirrors the backtest exactly (same float
-    operations in the same order, so the bot and the backtest agree).
+    Diawali rata-rata sederhana n perubahan naik/turun pertama, lalu
+    dihaluskan ala Wilder. Urutan operasi float dipertahankan sama
+    dengan backtest agar bot dan backtest selalu sepakat.
     """
-    if len(closes) <= n:
+    if len(history) <= length:
         return None
-    gains = [0.0] * len(closes)
-    losses = [0.0] * len(closes)
-    for i in range(1, len(closes)):
-        d = closes[i] - closes[i - 1]
-        if d > 0:
-            gains[i] = float(d)
-        elif d < 0:
-            losses[i] = float(-d)
-    avg_gain = sum(gains[1:n + 1]) / n
-    avg_loss = sum(losses[1:n + 1]) / n
-    rsi = None
-    for i in range(n + 1, len(closes)):
-        avg_gain = (avg_gain * (n - 1) + gains[i]) / n
-        avg_loss = (avg_loss * (n - 1) + losses[i]) / n
-        if avg_loss == 0:
-            rsi = 100.0
+    ups = [0.0] * len(history)
+    downs = [0.0] * len(history)
+    for idx in range(1, len(history)):
+        delta = history[idx] - history[idx - 1]
+        if delta > 0:
+            ups[idx] = float(delta)
+        elif delta < 0:
+            downs[idx] = float(-delta)
+    mean_up = sum(ups[1:length + 1]) / length
+    mean_down = sum(downs[1:length + 1]) / length
+    outcome = None
+    for idx in range(length + 1, len(history)):
+        mean_up = (mean_up * (length - 1) + ups[idx]) / length
+        mean_down = (mean_down * (length - 1) + downs[idx]) / length
+        if mean_down == 0:
+            outcome = 100.0
         else:
-            rsi = 100.0 - 100.0 / (1.0 + avg_gain / avg_loss)
-    return rsi
+            outcome = 100.0 - 100.0 / (1.0 + mean_up / mean_down)
+    return outcome
 
 
-def ma_last(closes, n=MA_N):
-    """Mean of the n closes before the latest one, or None."""
-    if len(closes) <= n:
+def prior_mean(history, length=TREND_LEN):
+    """Rata-rata length close sebelum close terakhir, atau None."""
+    if len(history) <= length:
         return None
-    return sum(closes[len(closes) - n - 1:len(closes) - 1]) // n
+    return sum(history[len(history) - length - 1:len(history) - 1]) // length
 
 
-class Bot:
-    def __init__(self, hello):
-        self.hello = hello
-        self.warmup_bars = hello.get("warmup_bars", 0)
-        self.seq = -1
-        self.closes = []
-        self.cash = int(hello["capital"]["quote_units"])
-        self.qty = 0
-        self.mode = "flat"  # flat | building | holding | exiting
-        self.legs_left = 0
-        self.hold = 0
-        self.avg_cost = 0  # average buy fill price (price-scale units)
-        self.next_client = 1
-        self.pending = None  # (client_id, side) of the order sent last batch
+class Scalper:
+    def __init__(self, greeting):
+        self.greeting = greeting
+        self.warmup = greeting.get("warmup_bars", 0)
+        self.sequence = -1
+        self.history = []
+        self.cash_units = int(greeting["capital"]["quote_units"])
+        self.holding_qty = 0
+        self.phase = "flat"  # flat | building | holding | exiting
+        self.legs_remaining = 0
+        self.bars_held = 0
+        self.entry_price = 0  # harga fill beli rata-rata (skala harga)
+        self.order_counter = 1
+        self.awaiting = None  # (client_id, side) order dari batch lalu
 
-    def position_value(self, close):
-        return self.qty * close // VALUE_DIV
+    def value_now(self, close):
+        return self.holding_qty * close // QTY_PRICE_DIVISOR
 
-    def leg_qty(self, close):
-        """Quantity worth at least one 100 USDC leg at the close (round up)."""
-        q = (LEG_QUOTE_UNITS * VALUE_DIV + close - 1) // close
-        return q if q < self.qty else self.qty
+    def chunk_qty(self, close):
+        """Qty yang nilainya minimal satu kaki 100 USDC pada close (dibulatkan ke atas)."""
+        wanted = (LEG_USDC_UNITS * QTY_PRICE_DIVISOR + close - 1) // close
+        return wanted if wanted < self.holding_qty else self.holding_qty
 
-    def buy_order(self):
-        cid = "o%d" % self.next_client
-        self.next_client += 1
-        self.pending = (cid, "buy")
-        return {"side": "buy", "client_id": cid, "symbol": SYMBOL,
-                "notional_quote_units": str(LEG_QUOTE_UNITS),
-                "max_slippage_bps": MAX_SLIPPAGE_BPS}
+    def place_buy(self):
+        tag = "o%d" % self.order_counter
+        self.order_counter += 1
+        self.awaiting = (tag, "buy")
+        return {"side": "buy", "client_id": tag, "symbol": ASSET,
+                "notional_quote_units": str(LEG_USDC_UNITS),
+                "max_slippage_bps": SLIPPAGE_CAP_BPS}
 
-    def sell_order(self, qty):
-        cid = "o%d" % self.next_client
-        self.next_client += 1
-        self.pending = (cid, "sell")
-        return {"side": "sell", "client_id": cid, "symbol": SYMBOL,
+    def place_sell(self, qty):
+        tag = "o%d" % self.order_counter
+        self.order_counter += 1
+        self.awaiting = (tag, "sell")
+        return {"side": "sell", "client_id": tag, "symbol": ASSET,
                 "qty": str(qty),
-                "max_slippage_bps": MAX_SLIPPAGE_BPS}
+                "max_slippage_bps": SLIPPAGE_CAP_BPS}
 
-    def apply_fills(self, fills):
-        """Fold the previous batch's fills in (avg cost, legs, mode)."""
-        if self.pending is None:
+    def settle_fills(self, fills):
+        """Lipat fill batch sebelumnya ke dalam state (harga rata-rata, kaki, fase)."""
+        if self.awaiting is None:
             return
-        cid, side = self.pending
-        self.pending = None
-        for f in fills:
-            if f.get("client_id") != cid:
+        tag, side = self.awaiting
+        self.awaiting = None
+        for fill in fills:
+            if fill.get("client_id") != tag:
                 continue
-            if f.get("status") != "filled":
-                return  # rejected: retry the same step next batch
+            if fill.get("status") != "filled":
+                return  # ditolak: ulangi langkah yang sama di batch berikut
             if side == "buy":
-                price = int(f["price"])
-                fq = int(f["qty"])
-                # self.qty is still the pre-fill quantity here
-                # (apply_account runs after apply_fills).
-                qty_before = self.qty
+                price = int(fill["price"])
+                filled_qty = int(fill["qty"])
+                # self.holding_qty di sini masih qty sebelum fill
+                # (sync_account baru jalan sesudah settle_fills).
+                qty_before = self.holding_qty
                 if qty_before > 0:
-                    self.avg_cost = (self.avg_cost * qty_before + price * fq) // (qty_before + fq)
+                    self.entry_price = (self.entry_price * qty_before + price * filled_qty) // (qty_before + filled_qty)
                 else:
-                    self.avg_cost = price
-                self.legs_left -= 1
-                if self.legs_left <= 0 and self.mode == "building":
-                    self.mode = "holding"
-                    self.hold = 0
+                    self.entry_price = price
+                self.legs_remaining -= 1
+                if self.legs_remaining <= 0 and self.phase == "building":
+                    self.phase = "holding"
+                    self.bars_held = 0
             else:
-                fq = int(f["qty"])
-                qty_after = self.qty - fq
-                self.legs_left -= 1
-                if qty_after <= 0 or self.legs_left <= 0:
-                    self.mode = "flat"
-                    self.avg_cost = 0
+                filled_qty = int(fill["qty"])
+                qty_after = self.holding_qty - filled_qty
+                self.legs_remaining -= 1
+                if qty_after <= 0 or self.legs_remaining <= 0:
+                    self.phase = "flat"
+                    self.entry_price = 0
             return
 
-    def apply_account(self, account):
-        self.cash = int(account["cash_quote_units"])
+    def sync_account(self, account):
+        self.cash_units = int(account["cash_quote_units"])
         qty = 0
-        for p in account.get("positions", []):
-            if p.get("symbol") == SYMBOL:
-                qty = int(p["qty"])
-        self.qty = qty
+        for pos in account.get("positions", []):
+            if pos.get("symbol") == ASSET:
+                qty = int(pos["qty"])
+        self.holding_qty = qty
         if qty == 0:
-            self.avg_cost = 0
-            if self.mode in ("holding", "exiting"):
-                self.mode = "flat"
+            self.entry_price = 0
+            if self.phase in ("holding", "exiting"):
+                self.phase = "flat"
 
-    def on_batch(self, batch):
-        self.seq = batch["seq"]
-        self.apply_fills(batch.get("fills", []))
-        self.apply_account(batch["account"])
-        bars = [b for b in batch.get("bars", []) if b.get("symbol") == SYMBOL]
+    def decide(self, batch):
+        self.sequence = batch["seq"]
+        self.settle_fills(batch.get("fills", []))
+        self.sync_account(batch["account"])
+        bars = [b for b in batch.get("bars", []) if b.get("symbol") == ASSET]
         if not bars:
             return []
         bar = bars[0]
         close = int(bar["c"])
-        self.closes.append(close)
-        if self.seq < self.warmup_bars:
-            return []  # warm-up: build history, send nothing
-        if self.pending is not None:
-            return []  # one order in flight at most; it resolves next batch
-        if self.mode == "flat":
-            rsi = rsi_last(self.closes)
-            ma = ma_last(self.closes)
-            if (rsi is not None and rsi < RSI_BUY and ma is not None
-                    and close > ma and self.cash >= LEG_QUOTE_UNITS):
-                self.mode = "building"
-                self.legs_left = TARGET_LEGS
-                return [self.buy_order()]
+        self.history.append(close)
+        if self.sequence < self.warmup:
+            return []  # pemanasan: bangun riwayat, jangan kirim apa pun
+        if self.awaiting is not None:
+            return []  # paling banyak satu order mengambang; selesai di batch berikut
+        if self.phase == "flat":
+            rsi = wilder_rsi(self.history)
+            trend = prior_mean(self.history)
+            if (rsi is not None and rsi < RSI_ENTRY_MAX and trend is not None
+                    and close > trend and self.cash_units >= LEG_USDC_UNITS):
+                self.phase = "building"
+                self.legs_remaining = LEGS_TARGET
+                return [self.place_buy()]
             return []
-        if self.mode == "building":
-            if self.legs_left <= 0:
-                self.mode = "holding"
-                self.hold = 0
+        if self.phase == "building":
+            if self.legs_remaining <= 0:
+                self.phase = "holding"
+                self.bars_held = 0
                 return []
-            if self.cash >= LEG_QUOTE_UNITS:
-                return [self.buy_order()]
-            # Cannot fund another full 100 USDC leg: hold what was built.
-            self.mode = "holding"
-            self.hold = 0
+            if self.cash_units >= LEG_USDC_UNITS:
+                return [self.place_buy()]
+            # Kas tak cukup untuk satu kaki penuh 100 USDC lagi: tahan yang sudah terbangun.
+            self.phase = "holding"
+            self.bars_held = 0
             return []
-        if self.mode == "holding":
-            self.hold += 1
-            if self.qty > 0 and self.avg_cost:
-                gain = (close - self.avg_cost) * 10000 // self.avg_cost
-                if gain >= TP_BPS or gain <= -SL_BPS or self.hold >= MAX_HOLD:
-                    pos_val = self.position_value(close)
-                    self.legs_left = pos_val // LEG_QUOTE_UNITS
-                    if self.legs_left < 1:
-                        self.legs_left = 1
-                    self.mode = "exiting"
-                    if self.legs_left <= 1:
-                        return [self.sell_order(self.qty)]
-                    return [self.sell_order(self.leg_qty(close))]
+        if self.phase == "holding":
+            self.bars_held += 1
+            if self.holding_qty > 0 and self.entry_price:
+                gain = (close - self.entry_price) * 10000 // self.entry_price
+                if gain >= TAKE_BPS or gain <= -STOP_BPS or self.bars_held >= HOLD_LIMIT:
+                    pos_val = self.value_now(close)
+                    self.legs_remaining = pos_val // LEG_USDC_UNITS
+                    if self.legs_remaining < 1:
+                        self.legs_remaining = 1
+                    self.phase = "exiting"
+                    if self.legs_remaining <= 1:
+                        return [self.place_sell(self.holding_qty)]
+                    return [self.place_sell(self.chunk_qty(close))]
             return []
-        if self.mode == "exiting":
-            if self.qty > 0 and self.legs_left > 0:
-                if self.legs_left <= 1:
-                    return [self.sell_order(self.qty)]
-                return [self.sell_order(self.leg_qty(close))]
-            if self.qty == 0:
-                self.mode = "flat"
-                self.avg_cost = 0
+        if self.phase == "exiting":
+            if self.holding_qty > 0 and self.legs_remaining > 0:
+                if self.legs_remaining <= 1:
+                    return [self.place_sell(self.holding_qty)]
+                return [self.place_sell(self.chunk_qty(close))]
+            if self.holding_qty == 0:
+                self.phase = "flat"
+                self.entry_price = 0
             return []
         return []
 
 
-def run():
-    src = sys.stdin.buffer
-    out = sys.stdout
-    bot = None
+def serve():
+    source = sys.stdin.buffer
+    sink = sys.stdout
+    trader = None
     while True:
-        raw = src.readline()
+        raw = source.readline()
         if not raw:
             return
         line = raw.decode("utf-8").strip()
@@ -246,15 +245,15 @@ def run():
         msg = json.loads(line)
         kind = msg.get("type")
         if kind == "hello":
-            if msg.get("protocol") != PROTOCOL:
+            if msg.get("protocol") != PROTOCOL_ID:
                 raise SystemExit("unsupported protocol: %r" % (msg.get("protocol"),))
-            bot = Bot(msg)
+            trader = Scalper(msg)
         elif kind == "batch":
-            orders = bot.on_batch(msg)
-            out.write(json.dumps({"type": "reply", "seq": msg["seq"],
-                                  "orders": orders},
-                                 separators=(",", ":"), ensure_ascii=False) + "\n")
-            out.flush()
+            orders = trader.decide(msg)
+            sink.write(json.dumps({"type": "reply", "seq": msg["seq"],
+                                   "orders": orders},
+                                  separators=(",", ":"), ensure_ascii=False) + "\n")
+            sink.flush()
         elif kind == "done":
             return
         else:
@@ -262,4 +261,4 @@ def run():
 
 
 if __name__ == "__main__":
-    run()
+    serve()
